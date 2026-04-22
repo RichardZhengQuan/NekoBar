@@ -1,0 +1,8 @@
+.DS_Store
+.codex/
+.build/
+.home/
+dist/
+Sources/NekoBar/Resources/AppIcon.iconset/
+*.xcuserstate
+DerivedData/
