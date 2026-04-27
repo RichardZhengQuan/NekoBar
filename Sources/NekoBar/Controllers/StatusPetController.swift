@@ -14,18 +14,11 @@ final class StatusPetController: NSObject, StatusMenuControllerDelegate {
     private var menuController: StatusMenuController!
     private var selectedPet: MenuBarPet
     private var overlapState: DigitalCatOverlapState = .clear
-    private var activePose: DigitalCatPose = .idle
-    private var stageAnchorPosition = DigitalCatRenderer.stageTravelWidth / 2
-    private var stagePosition = DigitalCatRenderer.stageTravelWidth / 2
-    private var facingRight = true
-    private var animationFrame = 0
-    private var poseFrame = 0
-    private var poseFrameBase = 0
-    private var poseTicksRemaining = 0
-    private var blinkCooldownTicks = 18
-    private var earTwitchCooldownTicks = 36
-    private var tailFlickCooldownTicks = 30
-    private var motionCooldownTicks = 72
+    private var petPosition = PetStagePosition(initialX: DigitalCatRenderer.stageTravelWidth / 2)
+    private var facingDirection: PetFacingDirection = .right
+    private var poseAnimation = PetPoseAnimation()
+    private var behaviorPhase: PetBehaviorPhase = .idle(ticksRemaining: 8)
+    private let behaviorScheduler = PetBehaviorScheduler()
     private var cursorLookCooldownTicks = 0
     private var reduceMotionEnabled = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     private var animationTimer: Timer?
@@ -42,7 +35,7 @@ final class StatusPetController: NSObject, StatusMenuControllerDelegate {
 
         super.init()
 
-        resetStageAnchor(for: selectedPet)
+        resetStagePosition(for: selectedPet)
         menuController = StatusMenuController(
             delegate: self,
             launchAtLoginAvailable: loginItemService.isSupported
@@ -87,8 +80,8 @@ final class StatusPetController: NSObject, StatusMenuControllerDelegate {
         selectedPet = pet
         defaults.set(pet.rawValue, forKey: DefaultsKey.selectedPet)
         resetBehavior()
-        resetStageAnchor(for: pet)
-        facingRight = true
+        resetStagePosition(for: pet)
+        facingDirection = .right
         startBehavior(reduceMotionEnabled ? .alert : .bounce, duration: reduceMotionEnabled ? 2 : 5)
         updateButtonImage()
         menuController.update(
@@ -204,12 +197,12 @@ final class StatusPetController: NSObject, StatusMenuControllerDelegate {
         let colorMode = MenuBarCatAppearanceResolver.colorMode(for: button)
         button.image = petRenderer.image(
             pet: selectedPet,
-            pose: activePose,
+            pose: poseAnimation.pose,
             overlapState: overlapState,
             colorMode: colorMode,
-            animationFrame: currentPoseFrame,
-            stageOffset: stagePosition,
-            facingRight: facingRight
+            animationFrame: poseAnimation.currentFrame,
+            stageOffset: petPosition.x,
+            facingRight: facingDirection.isFacingRight
         )
     }
 
@@ -239,63 +232,27 @@ final class StatusPetController: NSObject, StatusMenuControllerDelegate {
     }
 
     private func advanceAnimationFrame() {
-        animationFrame = (animationFrame + 1) % 360
         overlapState = detectedOverlapState()
         advanceBehavior()
+        poseAnimation.advanceFrame()
         updateButtonImage()
     }
 
-    private var currentPoseFrame: Int {
-        activePose == .idle ? poseFrameBase + poseFrame : poseFrame
-    }
-
     private func advanceBehavior() {
-        if poseTicksRemaining > 0 {
-            poseTicksRemaining -= 1
-            poseFrame += 1
-            updateStageNudgeForCurrentBehavior()
-
-            if poseTicksRemaining == 0 {
-                resetBehavior()
-            }
-            return
-        }
-
         if cursorLookCooldownTicks > 0 {
             cursorLookCooldownTicks -= 1
         }
 
-        decrementIdleCooldowns()
-
-        if startCursorLookIfNeeded() {
-            return
+        switch behaviorPhase {
+        case .walking:
+            advanceWalking()
+        case .idle(let ticksRemaining):
+            advanceIdle(ticksRemaining: ticksRemaining)
+        case .performing(let ticksRemaining):
+            advanceTimedAction(ticksRemaining: ticksRemaining, resumesWithLongPause: false)
+        case .sleeping(let ticksRemaining):
+            advanceTimedAction(ticksRemaining: ticksRemaining, resumesWithLongPause: true)
         }
-
-        if blinkCooldownTicks == 0 {
-            startIdleMicroAction(frameBase: 7, duration: 1)
-            blinkCooldownTicks = nextBlinkCooldown()
-            return
-        }
-
-        if earTwitchCooldownTicks == 0 {
-            startIdleMicroAction(frameBase: Bool.random() ? 2 : 11, duration: 2)
-            earTwitchCooldownTicks = nextEarTwitchCooldown()
-            return
-        }
-
-        if tailFlickCooldownTicks == 0 {
-            startIdleMicroAction(frameBase: 1, duration: 4)
-            tailFlickCooldownTicks = nextTailFlickCooldown()
-            return
-        }
-
-        if motionCooldownTicks == 0 {
-            startRandomSurpriseBehavior()
-            motionCooldownTicks = nextMotionCooldown()
-            return
-        }
-
-        resetBehavior()
     }
 
     private func triggerClickReaction() {
@@ -317,7 +274,8 @@ final class StatusPetController: NSObject, StatusMenuControllerDelegate {
             return false
         }
 
-        let distanceFromCenter = mouseLocation.x - buttonFrame.midX
+        let petCenterX = buttonFrame.minX + petPosition.x + (DigitalCatRenderer.petGridWidth / 2)
+        let distanceFromCenter = mouseLocation.x - petCenterX
         let pose: DigitalCatPose
         if abs(distanceFromCenter) < 7 {
             pose = .alert
@@ -330,108 +288,117 @@ final class StatusPetController: NSObject, StatusMenuControllerDelegate {
         return true
     }
 
-    private func startRandomSurpriseBehavior() {
-        let choices: [(pose: DigitalCatPose, duration: Int)]
-        if reduceMotionEnabled {
-            choices = [
-                (.lookLeft, 2),
-                (.lookRight, 2),
-                (.alert, 2),
-                (.stretch, 3)
-            ]
-        } else {
-            choices = [
-                (.lookLeft, 3),
-                (.lookRight, 3),
-                (.alert, 3),
-                (.hop, 4),
-                (.bounce, 5),
-                (.stretch, 5)
-            ]
-        }
+    private func advanceWalking() {
+        updateFacingTowardTarget()
+        poseAnimation.start(.walk)
 
-        let petChoices = selectedPet.surpriseBehaviors(reduceMotionEnabled: reduceMotionEnabled)
-        guard let behavior = (petChoices.isEmpty ? choices : petChoices).randomElement() else {
-            activePose = .idle
+        let arrived = petPosition.advanceTowardTarget(by: movementStep)
+        if arrived {
+            startScheduledAction(behaviorScheduler.arrivalAction(
+                currentX: petPosition.x,
+                bounds: petPosition.bounds,
+                pet: selectedPet,
+                reduceMotionEnabled: reduceMotionEnabled
+            ))
+        }
+    }
+
+    private func advanceIdle(ticksRemaining: Int) {
+        poseAnimation.start(.idle)
+
+        if startCursorLookIfNeeded() {
             return
         }
 
-        startBehavior(behavior.pose, duration: behavior.duration)
+        let nextTicksRemaining = ticksRemaining - 1
+        guard nextTicksRemaining <= 0 else {
+            behaviorPhase = .idle(ticksRemaining: nextTicksRemaining)
+            return
+        }
+
+        startScheduledAction(behaviorScheduler.nextRoamAction(
+            currentX: petPosition.x,
+            bounds: petPosition.bounds,
+            pet: selectedPet,
+            reduceMotionEnabled: reduceMotionEnabled
+        ))
+    }
+
+    private func advanceTimedAction(ticksRemaining: Int, resumesWithLongPause: Bool) {
+        let nextTicksRemaining = ticksRemaining - 1
+        guard nextTicksRemaining <= 0 else {
+            behaviorPhase = resumesWithLongPause
+                ? .sleeping(ticksRemaining: nextTicksRemaining)
+                : .performing(ticksRemaining: nextTicksRemaining)
+            return
+        }
+
+        startScheduledAction(.idle(ticks: behaviorScheduler.nextPauseDuration(
+            pet: selectedPet,
+            reduceMotionEnabled: reduceMotionEnabled,
+            prefersLongPause: resumesWithLongPause
+        )))
     }
 
     private func startBehavior(_ pose: DigitalCatPose, duration: Int, frameBase: Int = 0) {
-        activePose = pose
-        if pose == .lookLeft {
-            facingRight = false
-        } else if pose == .lookRight {
-            facingRight = true
+        startScheduledAction(.pose(pose, duration: max(duration, 1), frameBase: frameBase))
+    }
+
+    private func startScheduledAction(_ action: PetScheduledAction) {
+        switch action {
+        case .walk(let targetX):
+            petPosition.setTarget(targetX)
+            updateFacingTowardTarget()
+            poseAnimation.start(.walk)
+            behaviorPhase = .walking
+        case .idle(let ticks):
+            poseAnimation.start(.idle)
+            behaviorPhase = .idle(ticksRemaining: max(ticks, 1))
+        case .pose(let pose, let duration, let frameBase):
+            if pose == .lookLeft {
+                facingDirection = .left
+            } else if pose == .lookRight {
+                facingDirection = .right
+            }
+
+            poseAnimation.start(pose, frameBase: frameBase)
+            behaviorPhase = .performing(ticksRemaining: max(duration, 1))
+        case .sleep(let duration):
+            poseAnimation.start(.sleep)
+            behaviorPhase = .sleeping(ticksRemaining: max(duration, 1))
+        case .turn(let duration):
+            facingDirection.turnAround()
+            poseAnimation.start(.idle)
+            behaviorPhase = .performing(ticksRemaining: max(duration, 1))
         }
-        poseFrame = 0
-        poseFrameBase = frameBase
-        poseTicksRemaining = max(duration, 1)
-        updateStageNudgeForCurrentBehavior()
     }
 
-    private func startIdleMicroAction(frameBase: Int, duration: Int) {
-        startBehavior(.idle, duration: duration, frameBase: frameBase)
-    }
-
-    private func updateStageNudgeForCurrentBehavior() {
-        let direction: CGFloat = facingRight ? 1 : -1
-        let nudge: CGFloat
-        switch activePose {
-        case .hop:
-            nudge = poseFrame == 1 || poseFrame == 2 ? 2 : 0
-        case .bounce:
-            nudge = poseFrame == 1 || poseFrame == 2 ? 1 : 0
-        case .stretch:
-            nudge = -1 * direction
-        case .alert:
-            nudge = 0
-        case .lookLeft, .lookRight:
-            nudge = 0
-        case .idle:
-            nudge = 0
+    private func updateFacingTowardTarget() {
+        let delta = petPosition.targetX - petPosition.x
+        guard abs(delta) > 0.1 else {
+            return
         }
 
-        let maxPosition = DigitalCatRenderer.stageTravelWidth
-        stagePosition = min(max(stageAnchorPosition + (nudge * direction), 0), maxPosition)
+        facingDirection = delta > 0 ? .right : .left
     }
 
-    private func resetStageAnchor(for pet: MenuBarPet) {
-        stageAnchorPosition = pet.initialStagePosition
-        stagePosition = stageAnchorPosition
+    private var movementStep: CGFloat {
+        let multiplier: CGFloat = reduceMotionEnabled ? 0.45 : 1
+        return max(selectedPet.stageSpeed * multiplier, 0.16)
+    }
+
+    private func resetStagePosition(for pet: MenuBarPet) {
+        petPosition.reset(to: pet.initialStagePosition)
     }
 
     private func resetBehavior() {
-        activePose = .idle
-        poseFrame = 0
-        poseFrameBase = 0
-        poseTicksRemaining = 0
-        stagePosition = stageAnchorPosition
-    }
-
-    private func decrementIdleCooldowns() {
-        blinkCooldownTicks = max(0, blinkCooldownTicks - 1)
-        earTwitchCooldownTicks = max(0, earTwitchCooldownTicks - 1)
-        tailFlickCooldownTicks = max(0, tailFlickCooldownTicks - 1)
-        motionCooldownTicks = max(0, motionCooldownTicks - 1)
-    }
-
-    private func nextBlinkCooldown() -> Int {
-        reduceMotionEnabled ? Int.random(in: 9...20) : Int.random(in: 16...42)
-    }
-
-    private func nextEarTwitchCooldown() -> Int {
-        reduceMotionEnabled ? Int.random(in: 20...44) : Int.random(in: 28...68)
-    }
-
-    private func nextTailFlickCooldown() -> Int {
-        reduceMotionEnabled ? Int.random(in: 22...52) : Int.random(in: 24...64)
-    }
-
-    private func nextMotionCooldown() -> Int {
-        reduceMotionEnabled ? Int.random(in: 38...86) : Int.random(in: 46...116)
+        poseAnimation.reset()
+        petPosition.setTarget(petPosition.x)
+        behaviorPhase = .idle(ticksRemaining: behaviorScheduler.nextPauseDuration(
+            pet: selectedPet,
+            reduceMotionEnabled: reduceMotionEnabled,
+            prefersLongPause: false
+        ))
     }
 
     private func showError(_ error: Error) {
@@ -450,12 +417,18 @@ final class StatusPetController: NSObject, StatusMenuControllerDelegate {
             return .clear
         }
 
-        let overlapFrame = buttonFrame.intersection(notchColumnFrame)
+        let petFrame = CGRect(
+            x: buttonFrame.minX + petPosition.x,
+            y: buttonFrame.minY,
+            width: min(DigitalCatRenderer.petGridWidth, buttonFrame.width),
+            height: buttonFrame.height
+        )
+        let overlapFrame = petFrame.intersection(notchColumnFrame)
         guard !overlapFrame.isNull, overlapFrame.width > 0 else {
             return .clear
         }
 
-        let comparisonWidth = min(buttonFrame.width, notchColumnFrame.width)
+        let comparisonWidth = min(petFrame.width, notchColumnFrame.width)
         guard comparisonWidth > 0 else {
             return .partial
         }
@@ -492,6 +465,243 @@ final class StatusPetController: NSObject, StatusMenuControllerDelegate {
             width: notchWidth,
             height: screen.frame.height
         )
+    }
+}
+
+private enum PetFacingDirection {
+    case left
+    case right
+
+    var isFacingRight: Bool {
+        self == .right
+    }
+
+    mutating func turnAround() {
+        self = self == .right ? .left : .right
+    }
+}
+
+private enum PetBehaviorPhase {
+    case walking
+    case idle(ticksRemaining: Int)
+    case performing(ticksRemaining: Int)
+    case sleeping(ticksRemaining: Int)
+}
+
+private enum PetScheduledAction {
+    case walk(targetX: CGFloat)
+    case idle(ticks: Int)
+    case pose(DigitalCatPose, duration: Int, frameBase: Int)
+    case sleep(duration: Int)
+    case turn(duration: Int)
+}
+
+private struct PetStagePosition {
+    private(set) var x: CGFloat
+    private(set) var targetX: CGFloat
+    let bounds: ClosedRange<CGFloat>
+
+    init(
+        initialX: CGFloat,
+        bounds: ClosedRange<CGFloat> = 0...DigitalCatRenderer.stageTravelWidth
+    ) {
+        self.bounds = bounds
+        let clampedX = min(max(initialX, bounds.lowerBound), bounds.upperBound)
+        self.x = clampedX
+        self.targetX = clampedX
+    }
+
+    mutating func reset(to newX: CGFloat) {
+        let clampedX = clamped(newX)
+        x = clampedX
+        targetX = clampedX
+    }
+
+    mutating func setTarget(_ newTargetX: CGFloat) {
+        targetX = clamped(newTargetX)
+    }
+
+    mutating func advanceTowardTarget(by distance: CGFloat) -> Bool {
+        let delta = targetX - x
+        guard abs(delta) > 0.1 else {
+            x = targetX
+            return true
+        }
+
+        let step = min(abs(delta), max(distance, 0))
+        x = clamped(x + (delta > 0 ? step : -step))
+        return abs(targetX - x) <= 0.1
+    }
+
+    private func clamped(_ value: CGFloat) -> CGFloat {
+        min(max(value, bounds.lowerBound), bounds.upperBound)
+    }
+}
+
+private struct PetPoseAnimation {
+    private(set) var pose: DigitalCatPose = .idle
+    private var frame = 0
+    private var frameBase = 0
+
+    var currentFrame: Int {
+        pose == .idle ? frameBase + frame : frame
+    }
+
+    mutating func start(_ nextPose: DigitalCatPose, frameBase nextFrameBase: Int = 0) {
+        guard pose != nextPose || frameBase != nextFrameBase else {
+            return
+        }
+
+        pose = nextPose
+        frame = 0
+        frameBase = nextFrameBase
+    }
+
+    mutating func reset() {
+        pose = .idle
+        frame = 0
+        frameBase = 0
+    }
+
+    mutating func advanceFrame() {
+        frame = (frame + 1) % 360
+    }
+}
+
+private struct PetBehaviorScheduler {
+    func nextRoamAction(
+        currentX: CGFloat,
+        bounds: ClosedRange<CGFloat>,
+        pet: MenuBarPet,
+        reduceMotionEnabled: Bool
+    ) -> PetScheduledAction {
+        let roll = Int.random(in: 0..<100)
+        let sleepChance = pet.pausesOften ? 18 : 8
+        let sitChance = sleepChance + (pet.pausesOften ? 24 : 16)
+        let turnChance = sitChance + (pet.randomTurnInterval <= 36 ? 18 : 10)
+
+        if roll < sleepChance {
+            return .sleep(duration: sleepDuration(reduceMotionEnabled: reduceMotionEnabled))
+        }
+
+        if roll < sitChance {
+            return .pose(.sit, duration: sitDuration(reduceMotionEnabled: reduceMotionEnabled), frameBase: 0)
+        }
+
+        if roll < turnChance {
+            return .turn(duration: turnDuration(reduceMotionEnabled: reduceMotionEnabled))
+        }
+
+        return .walk(targetX: nextTargetX(
+            currentX: currentX,
+            bounds: bounds,
+            reduceMotionEnabled: reduceMotionEnabled
+        ))
+    }
+
+    func arrivalAction(
+        currentX: CGFloat,
+        bounds: ClosedRange<CGFloat>,
+        pet: MenuBarPet,
+        reduceMotionEnabled: Bool
+    ) -> PetScheduledAction {
+        let roll = Int.random(in: 0..<100)
+        if roll < 14 {
+            return .turn(duration: turnDuration(reduceMotionEnabled: reduceMotionEnabled))
+        }
+
+        if roll < 36 {
+            return .pose(
+                outwardLookPose(currentX: currentX, bounds: bounds),
+                duration: reduceMotionEnabled ? 3 : 5,
+                frameBase: 0
+            )
+        }
+
+        if roll < 48, let behavior = pet.surpriseBehaviors(
+            reduceMotionEnabled: reduceMotionEnabled
+        ).randomElement() {
+            return .pose(behavior.pose, duration: behavior.duration, frameBase: 0)
+        }
+
+        if roll < 60 {
+            return .pose(.sit, duration: sitDuration(reduceMotionEnabled: reduceMotionEnabled), frameBase: 0)
+        }
+
+        if roll < 68 {
+            return .sleep(duration: sleepDuration(reduceMotionEnabled: reduceMotionEnabled))
+        }
+
+        return .idle(ticks: nextPauseDuration(
+            pet: pet,
+            reduceMotionEnabled: reduceMotionEnabled,
+            prefersLongPause: false
+        ))
+    }
+
+    func nextPauseDuration(
+        pet: MenuBarPet,
+        reduceMotionEnabled: Bool,
+        prefersLongPause: Bool
+    ) -> Int {
+        if prefersLongPause || pet.pausesOften {
+            return reduceMotionEnabled ? Int.random(in: 8...18) : Int.random(in: 18...48)
+        }
+
+        return reduceMotionEnabled ? Int.random(in: 5...12) : Int.random(in: 8...24)
+    }
+
+    private func nextTargetX(
+        currentX: CGFloat,
+        bounds: ClosedRange<CGFloat>,
+        reduceMotionEnabled: Bool
+    ) -> CGFloat {
+        let span = bounds.upperBound - bounds.lowerBound
+        let minimumTravel = min(span * 0.45, reduceMotionEnabled ? 12 : 18)
+        guard span > 0 else {
+            return currentX
+        }
+
+        if Bool.random() {
+            return oppositeSideTarget(currentX: currentX, bounds: bounds)
+        }
+
+        for _ in 0..<8 {
+            let candidate = CGFloat.random(in: bounds.lowerBound...bounds.upperBound)
+            if abs(candidate - currentX) >= minimumTravel {
+                return candidate
+            }
+        }
+
+        return oppositeSideTarget(currentX: currentX, bounds: bounds)
+    }
+
+    private func oppositeSideTarget(currentX: CGFloat, bounds: ClosedRange<CGFloat>) -> CGFloat {
+        let midpoint = (bounds.lowerBound + bounds.upperBound) / 2
+        let edgeInset = min(CGFloat.random(in: 0...6), (bounds.upperBound - bounds.lowerBound) / 3)
+
+        if currentX < midpoint {
+            return bounds.upperBound - edgeInset
+        }
+
+        return bounds.lowerBound + edgeInset
+    }
+
+    private func outwardLookPose(currentX: CGFloat, bounds: ClosedRange<CGFloat>) -> DigitalCatPose {
+        let midpoint = (bounds.lowerBound + bounds.upperBound) / 2
+        return currentX < midpoint ? .lookLeft : .lookRight
+    }
+
+    private func sitDuration(reduceMotionEnabled: Bool) -> Int {
+        reduceMotionEnabled ? Int.random(in: 4...9) : Int.random(in: 8...18)
+    }
+
+    private func sleepDuration(reduceMotionEnabled: Bool) -> Int {
+        reduceMotionEnabled ? Int.random(in: 8...16) : Int.random(in: 20...44)
+    }
+
+    private func turnDuration(reduceMotionEnabled: Bool) -> Int {
+        reduceMotionEnabled ? 2 : Int.random(in: 3...6)
     }
 }
 
