@@ -61,12 +61,15 @@ enum DigitalCatOverlapState: Equatable {
 
 enum DigitalCatPose: Equatable {
     case idle
+    case walk
     case lookLeft
     case lookRight
     case alert
     case hop
     case bounce
     case stretch
+    case sit
+    case sleep
 }
 
 enum DigitalCatColorMode: Equatable {
@@ -196,6 +199,14 @@ struct DigitalCatRenderer {
         overlapState: DigitalCatOverlapState,
         animationFrame: Int
     ) -> PixelFrame {
+        if pose == .sit {
+            return sitFrame(animationFrame: animationFrame)
+        }
+
+        if pose == .sleep {
+            return sleepFrame(animationFrame: animationFrame)
+        }
+
         switch pet {
         case .cat:
             return catPixelFrame(
@@ -250,6 +261,8 @@ struct DigitalCatRenderer {
         switch pose {
         case .idle:
             return idleFrame(animationFrame: animationFrame)
+        case .walk:
+            return walkFrame(animationFrame: animationFrame)
         case .lookLeft:
             return lookFrame(direction: .left, animationFrame: animationFrame)
         case .lookRight:
@@ -262,6 +275,10 @@ struct DigitalCatRenderer {
             return bounceFrame(animationFrame: animationFrame)
         case .stretch:
             return stretchFrame(animationFrame: animationFrame)
+        case .sit:
+            return sitFrame(animationFrame: animationFrame)
+        case .sleep:
+            return sleepFrame(animationFrame: animationFrame)
         }
     }
 
@@ -327,6 +344,24 @@ struct DigitalCatRenderer {
             eyes: eyes,
             ear: ear,
             frontPawRaised: phase == 2 || phase == 3
+        )
+    }
+
+    private static func walkFrame(animationFrame: Int) -> PixelFrame {
+        let phase = positiveModulo(animationFrame, by: 8)
+        let bob = phase == 1 || phase == 5 ? -1 : 0
+        let headOffsetX = phase == 2 || phase == 3 ? 1 : 0
+        let tail: TailPose = phase % 4 < 2 ? .right : .upright
+        let ear: EarPose = phase == 4 ? .rightTwitch : .neutral
+
+        return catFrame(
+            headOffsetX: headOffsetX,
+            headOffsetY: bob,
+            bodyOffsetY: bob,
+            tail: tail,
+            eyes: .bright,
+            ear: ear,
+            frontPawRaised: phase == 1 || phase == 2 || phase == 5
         )
     }
 
@@ -416,6 +451,52 @@ struct DigitalCatRenderer {
         )
     }
 
+    private static func sitFrame(animationFrame: Int) -> PixelFrame {
+        let phase = positiveModulo(animationFrame, by: 18)
+        let ear: EarPose = phase == 3 ? .leftTwitch : phase == 12 ? .rightTwitch : .neutral
+        var filledBlocks = earBlocks(headX: 5, headY: 4, pose: ear)
+        filledBlocks.append(contentsOf: [
+            PixelBlock(x: 6, y: 4, width: 6, height: 2),
+            PixelBlock(x: 5, y: 6, width: 8, height: 4),
+            PixelBlock(x: 6, y: 10, width: 7, height: 4),
+            PixelBlock(x: 5, y: 13, width: 9, height: 3),
+            PixelBlock(x: 7, y: 15, width: 2, height: 1),
+            PixelBlock(x: 11, y: 15, width: 2, height: 1),
+            PixelBlock(x: 13, y: 11, width: 3, height: 2),
+            PixelBlock(x: 15, y: 10, width: 2, height: 1)
+        ])
+
+        return PixelFrame(
+            filledBlocks: filledBlocks,
+            cutoutBlocks: eyeBlocks(phase == 7 ? .blink : .bright, headX: 5, headY: 4)
+        )
+    }
+
+    private static func sleepFrame(animationFrame: Int) -> PixelFrame {
+        let phase = positiveModulo(animationFrame, by: 14)
+        let breath = phase == 4 || phase == 5 ? -1 : 0
+        let zOffset = phase < 7 ? 0 : 1
+        let filledBlocks = [
+            PixelBlock(x: 4, y: 7 + breath, width: 2, height: 3),
+            PixelBlock(x: 8, y: 7 + breath, width: 2, height: 3),
+            PixelBlock(x: 4, y: 9 + breath, width: 7, height: 4),
+            PixelBlock(x: 3, y: 12 + breath, width: 12, height: 3),
+            PixelBlock(x: 5, y: 14 + breath, width: 9, height: 2),
+            PixelBlock(x: 13, y: 10 + breath, width: 4, height: 2),
+            PixelBlock(x: 15, y: 9 + breath, width: 2, height: 1),
+            PixelBlock(x: 13 + zOffset, y: 4, width: 3, height: 1),
+            PixelBlock(x: 15 + zOffset, y: 3, width: 2, height: 1)
+        ]
+
+        return PixelFrame(
+            filledBlocks: filledBlocks,
+            cutoutBlocks: [
+                PixelBlock(x: 5, y: 11 + breath, width: 2, height: 1),
+                PixelBlock(x: 8, y: 11 + breath, width: 2, height: 1)
+            ]
+        )
+    }
+
     private static func catFrame(
         headOffsetX: Int = 0,
         headOffsetY: Int = 0,
@@ -456,7 +537,7 @@ struct DigitalCatRenderer {
     private static func dogFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 10)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
-        let lift = pose == .hop || pose == .bounce ? (phase % 4 == 1 ? -2 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -2, activeWhen: phase % 4 == 1)
         var filledBlocks = [
             PixelBlock(x: 4 + headOffsetX, y: 6 + lift, width: 8, height: 4),
             PixelBlock(x: 5 + headOffsetX, y: 4 + lift, width: 2, height: 3),
@@ -490,7 +571,12 @@ struct DigitalCatRenderer {
 
     private static func rabbitFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 12)
-        let lift = pose == .hop || pose == .bounce ? (phase % 4 == 1 || phase % 4 == 2 ? -2 : 0) : 0
+        let lift = motionLift(
+            for: pose,
+            phase: phase,
+            activeLift: -2,
+            activeWhen: phase % 4 == 1 || phase % 4 == 2
+        )
         let earLift = pose == .alert || phase == 2 ? -1 : 0
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
@@ -518,7 +604,7 @@ struct DigitalCatRenderer {
 
     private static func foxFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 10)
-        let lift = pose == .hop || pose == .bounce ? (phase % 4 == 1 ? -2 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -2, activeWhen: phase % 4 == 1)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 4 + headOffsetX, y: 4 + lift, width: 3, height: 4),
@@ -548,7 +634,7 @@ struct DigitalCatRenderer {
 
     private static func pandaFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 12)
-        let lift = pose == .hop || pose == .bounce ? (phase % 5 == 2 ? -1 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -1, activeWhen: phase % 5 == 2)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 4 + headOffsetX, y: 4 + lift, width: 3, height: 3),
@@ -579,7 +665,13 @@ struct DigitalCatRenderer {
 
     private static func birdFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 10)
-        let lift = pose == .hop || pose == .bounce || phase == 2 ? -1 : 0
+        let lift = motionLift(
+            for: pose,
+            phase: phase,
+            activeLift: -1,
+            activeWhen: true,
+            idleLiftWhen: phase == 2
+        )
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 7 + headOffsetX, y: 5 + lift, width: 5, height: 4),
@@ -604,7 +696,7 @@ struct DigitalCatRenderer {
 
     private static func hamsterFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 12)
-        let lift = pose == .hop || pose == .bounce ? (phase % 4 == 1 ? -1 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -1, activeWhen: phase % 4 == 1)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 5 + headOffsetX, y: 5 + lift, width: 3, height: 3),
@@ -631,7 +723,7 @@ struct DigitalCatRenderer {
 
     private static func bearFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 12)
-        let lift = pose == .hop || pose == .bounce ? (phase % 5 == 2 ? -1 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -1, activeWhen: phase % 5 == 2)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 4 + headOffsetX, y: 4 + lift, width: 3, height: 3),
@@ -658,7 +750,7 @@ struct DigitalCatRenderer {
 
     private static func otterFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 12)
-        let lift = pose == .hop || pose == .bounce ? (phase % 4 == 1 ? -1 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -1, activeWhen: phase % 4 == 1)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 5 + headOffsetX, y: 5 + lift, width: 7, height: 5),
@@ -685,7 +777,7 @@ struct DigitalCatRenderer {
 
     private static func redPandaFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 10)
-        let lift = pose == .hop || pose == .bounce ? (phase % 4 == 1 ? -2 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -2, activeWhen: phase % 4 == 1)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 4 + headOffsetX, y: 4 + lift, width: 3, height: 4),
@@ -714,7 +806,7 @@ struct DigitalCatRenderer {
 
     private static func duckFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 10)
-        let lift = pose == .hop || pose == .bounce ? (phase % 4 == 1 ? -1 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -1, activeWhen: phase % 4 == 1)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 7 + headOffsetX, y: 5 + lift, width: 5, height: 4),
@@ -739,7 +831,7 @@ struct DigitalCatRenderer {
 
     private static func owlFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 14)
-        let lift = pose == .hop || pose == .bounce ? (phase % 5 == 2 ? -1 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -1, activeWhen: phase % 5 == 2)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 4 + headOffsetX, y: 4 + lift, width: 3, height: 4),
@@ -766,7 +858,7 @@ struct DigitalCatRenderer {
 
     private static func shibaFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 10)
-        let lift = pose == .hop || pose == .bounce ? (phase % 4 == 1 ? -2 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -2, activeWhen: phase % 4 == 1)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 4 + headOffsetX, y: 4 + lift, width: 3, height: 4),
@@ -796,7 +888,7 @@ struct DigitalCatRenderer {
 
     private static func corgiFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 10)
-        let lift = pose == .hop || pose == .bounce ? (phase % 4 == 1 ? -1 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -1, activeWhen: phase % 4 == 1)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 4 + headOffsetX, y: 5 + lift, width: 2, height: 4),
@@ -824,7 +916,7 @@ struct DigitalCatRenderer {
 
     private static func deerFrame(pose: DigitalCatPose, animationFrame: Int) -> PixelFrame {
         let phase = positiveModulo(animationFrame, by: 12)
-        let lift = pose == .hop || pose == .bounce ? (phase % 4 == 1 ? -1 : 0) : 0
+        let lift = motionLift(for: pose, phase: phase, activeLift: -1, activeWhen: phase % 4 == 1)
         let headOffsetX = pose == .lookLeft ? -1 : pose == .lookRight ? 1 : 0
         var filledBlocks = [
             PixelBlock(x: 5 + headOffsetX, y: 5 + lift, width: 2, height: 4),
@@ -851,6 +943,24 @@ struct DigitalCatRenderer {
                 PixelBlock(x: 9 + headOffsetX, y: 11 + lift, width: 2, height: 1)
             ]
         )
+    }
+
+    private static func motionLift(
+        for pose: DigitalCatPose,
+        phase: Int,
+        activeLift: Int,
+        activeWhen: Bool,
+        idleLiftWhen: Bool = false
+    ) -> Int {
+        if pose == .walk {
+            return phase % 4 == 1 ? max(activeLift, -1) : 0
+        }
+
+        if pose == .hop || pose == .bounce {
+            return activeWhen ? activeLift : 0
+        }
+
+        return idleLiftWhen ? activeLift : 0
     }
 
     private static func earBlocks(headX: Int, headY: Int, pose: EarPose) -> [PixelBlock] {
